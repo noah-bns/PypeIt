@@ -6,6 +6,16 @@ Main driver class for skysubtraction and extraction
 
 """
 
+# VERSION HISTORY
+# --------------------------------
+# v3.0 + Noah Bensoussan, 16/11/2026
+# - NEW: Added BADSKYSUB-aware extraction masks, gated to gtc_osiris_plus and
+#   the opt-in extraction parameter; the BADSKYSUB slit flag is preserved.
+# - NEW: Added zero-sky boxcar extraction from the processed science image for
+#   flagged slits, bypassing global and local sky subtraction.
+# - MODIFICATION: Excluded these slits from global/local spectral-flexure
+#   measurements and their QA mask without changing spatial flexure handling.
+
 import inspect
 import numpy as np
 import os
@@ -18,6 +28,29 @@ from pypeit.display import display
 from pypeit.qa import spec_flexure_qa
 from pypeit.core import skysub, extract, flexure, flat
 from pypeit.core.moment import moment1d
+
+
+# BADSKYSUB proposal: keep extraction opt-in and specific to GTC OSIRIS Plus.
+def _extract_badskysub_enabled(spectrograph, par):
+    return spectrograph.name == 'gtc_osiris_plus' \
+        and par['reduce']['extraction']['extract_badskysub']
+
+
+# BADSKYSUB proposal: relax only BADSKYSUB for extraction; retain it for
+# spectral-flexure eligibility and in the original slit mask.
+def _slit_extraction_masks(slits, allow_badskysub):
+    badskysub_slits = slits.bitmask.flagged(slits.mask, flag='BADSKYSUB')
+    extraction_mask = slits.mask.copy()
+    if allow_badskysub:
+        extraction_mask = slits.bitmask.turn_off(extraction_mask, 'BADSKYSUB')
+    extract_bpm = slits.bitmask.flagged(
+        extraction_mask, and_not=slits.bitmask.exclude_for_reducing)
+
+    flexure_bpm = extract_bpm.copy()
+    if allow_badskysub:
+        flexure_bpm |= badskysub_slits
+
+    return badskysub_slits, extract_bpm, flexure_bpm
 
 
 class Extract:
@@ -172,9 +205,11 @@ class Extract:
         self.initialize_slits(slits)
 
         # Internal bpm mask
-        self.extract_bpm = self.slits.bitmask.flagged(
-                                self.slits.mask,
-                                and_not=self.slits.bitmask.exclude_for_reducing)
+        # BADSKYSUB proposal: keep the original slit flags and derive separate
+        # extraction and flexure masks when the instrument-specific option is on.
+        self.extract_badskysub = _extract_badskysub_enabled(self.spectrograph, self.par)
+        self.badskysub_slits, self.extract_bpm, self.flexure_bpm = \
+            _slit_extraction_masks(self.slits, self.extract_badskysub)
         self.extract_bpm_init = self.extract_bpm.copy()
 
         # These may be None (i.e. COADD2D)
@@ -364,12 +399,30 @@ class Extract:
 
             # This will hold the extracted objects
             self.sobjs = self.sobjs_obj.copy()
+            self.skymodel = global_sky.copy()
+            self.bkg_redux_skymodel = bkg_redux_global_sky.copy() \
+                if bkg_redux_global_sky is not None else None
 
             # Quick loop over the objects
+            zero_sky = None
             for sobj in self.sobjs:
                 # True  = Good, False = Bad for inmask
                 thismask = self.slitmask == sobj.SLITID  # pixels for this slit
                 inmask = self.sciImg.select_flag(invert=True) & thismask
+                slit_idx = self.slits.spatid_to_zero(sobj.SLITID)
+                if self.extract_badskysub and self.badskysub_slits[slit_idx]:
+                    # BADSKYSUB proposal: extract from the science image with
+                    # zero sky, rather than the globally sky-subtracted image.
+                    log.warning(
+                        f'Slit {sobj.SLITID} is flagged BADSKYSUB; extracting a boxcar spectrum '
+                        'without subtracting sky')
+                    self.skymodel[thismask] = 0.0
+                    if self.bkg_redux_skymodel is not None:
+                        self.bkg_redux_skymodel[thismask] = 0.0
+                    if zero_sky is None:
+                        zero_sky = np.zeros_like(self.sciImg.image)
+                    self._extract_badskysub_boxcar(sobj, inmask, zero_sky)
+                    continue
                 extract_sky = global_sky if bkg_redux_global_sky is None else bkg_redux_global_sky
                 # Do it
                 sobj.extract_boxcar(
@@ -384,8 +437,6 @@ class Extract:
             # NOTE: fullmask is a bit mask, make sure it's treated as such, not
             # a boolean (e.g., bad pixel) mask.
             self.outmask = self.sciImg.fullmask.copy()
-            self.skymodel = global_sky.copy()
-            self.bkg_redux_skymodel = bkg_redux_global_sky.copy() if bkg_redux_global_sky is not None else None
 
         else:  # Local sky subtraction and optimal extraction.
             model_noise_1 = not self.bkg_redux if model_noise is None else model_noise
@@ -533,7 +584,8 @@ class Extract:
         # Prepare a list of slit spectra, if required.
         if mode == "global":
             log.info('Performing global spectral flexure correction')
-            gd_slits = np.logical_not(self.extract_bpm)
+            # BADSKYSUB proposal: flagged slits are not used to measure flexure.
+            gd_slits = np.logical_not(self.flexure_bpm)
             trace_spat = 0.5 * (self.slits_left + self.slits_right)
             _global_sky = self.global_sky if self.bkg_redux_global_sky is None else self.bkg_redux_global_sky
             flex_list = flexure.spec_flexure_slit_global(self.sciImg, self.waveimg, _global_sky, self.par,
@@ -554,7 +606,8 @@ class Extract:
             log.info('Performing local spectral flexure correction')
             # Measure flexure:
             # If mode == local: specobjs != None and slitspecs = None
-            flex_list = flexure.spec_flexure_slit(self.slits, self.slits.slitord_id, self.extract_bpm,
+            # BADSKYSUB proposal: use the same exclusion mask for local flexure.
+            flex_list = flexure.spec_flexure_slit(self.slits, self.slits.slitord_id, self.flexure_bpm,
                                                   self.par['flexure']['spectrum'],
                                                   method=self.par['flexure']['spec_method'],
                                                   mxshft=self.par['flexure']['spec_maxshift'],
@@ -582,7 +635,7 @@ class Extract:
         if flex_list is not None:
             basename = f'{self.basename}_{mode}_{self.spectrograph.get_det_name(self.det)}'
             out_dir = os.path.join(self.par['rdx']['redux_path'], 'QA')
-            spec_flexure_qa(self.slits.slitord_id, self.extract_bpm, basename, flex_list,
+            spec_flexure_qa(self.slits.slitord_id, self.flexure_bpm, basename, flex_list,
                             specobjs=sobjs, out_dir=out_dir)
 
     def show(self, attr, image=None, showmask=False, sobjs=None,
@@ -758,6 +811,7 @@ class MultiSlitExtract(Extract):
         base_gpm = self.sciImg.select_flag(invert=True)
 
         # Loop on slits
+        zero_sky = None
         for slit_idx in gdslits:
             slit_spat = self.slits.spat_id[slit_idx]
             log.info("Local sky subtraction and extraction for slit: {:d}".format(slit_spat))
@@ -768,6 +822,20 @@ class MultiSlitExtract(Extract):
             thismask = self.slitmask == slit_spat   # pixels for this slit
             # True  = Good, False = Bad for inmask
             ingpm = base_gpm & thismask
+
+            if self.extract_badskysub and self.badskysub_slits[slit_idx]:
+                # BADSKYSUB proposal: bypass local sky fitting for this slit.
+                log.warning(
+                    f'Slit {slit_spat} is flagged BADSKYSUB; extracting a boxcar spectrum '
+                    'without subtracting sky')
+                self.skymodel[thismask] = 0.0
+                if self.bkg_redux_skymodel is not None:
+                    self.bkg_redux_skymodel[thismask] = 0.0
+                if zero_sky is None:
+                    zero_sky = np.zeros_like(self.sciImg.image)
+                for sobj in self.sobjs[thisobj]:
+                    self._extract_badskysub_boxcar(sobj, ingpm, zero_sky)
+                continue
 
             # ... Just for readability
             model_full_slit = self.par['reduce']['extraction']['model_full_slit']
@@ -821,6 +889,13 @@ class MultiSlitExtract(Extract):
 
         # Return
         return self.skymodel, self.bkg_redux_skymodel, self.objmodel, self.ivarmodel, self.outmask, self.sobjs
+
+    # BADSKYSUB proposal: use boxcar extraction with an explicit zero-sky model.
+    def _extract_badskysub_boxcar(self, sobj, inmask, zero_sky):
+        sobj.extract_boxcar(
+            self.sciImg.image, self.sciImg.ivar, inmask, self.waveimg, zero_sky,
+            fwhmimg=self.fwhmimg, flatimg=self.flatimg, base_var=self.sciImg.base_var,
+            count_scale=self.sciImg.img_scale, noise_floor=self.sciImg.noise_floor)
 
 
 class EchelleExtract(Extract):

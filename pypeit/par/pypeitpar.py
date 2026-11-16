@@ -5042,6 +5042,11 @@ class SkySubPar(ParSet):
         pass
 
 
+# VERSION HISTORY
+# --------------------------------
+# v3.0 + Noah Bensoussan, 16/11/2026
+# - NEW: Added the opt-in extract_badskysub parameter (default False) to the
+#   extraction configuration and its dictionary/config parsing.
 class ExtractionPar(ParSet):
     """
     The parameter set used to hold arguments for functionality relevant
@@ -5053,7 +5058,8 @@ class ExtractionPar(ParSet):
 
     def __init__(self, boxcar_radius=None, std_prof_nsigma=None, min_frac_prof=None, sn_gauss=None,
                  model_full_slit=None, skip_extraction=None, skip_optimal=None,
-                 use_2dmodel_mask=None, use_user_fwhm=None, return_negative=None):
+                 use_2dmodel_mask=None, use_user_fwhm=None, return_negative=None,
+                 extract_badskysub=None):
 
         # Grab the parameter names and values from the function
         # arguments
@@ -5121,6 +5127,12 @@ class ExtractionPar(ParSet):
         dtypes['return_negative'] = bool
         descr['return_negative'] = 'If ``True`` the negative traces will be extracted and saved to disk'
 
+        # BADSKYSUB proposal: opt-in; runtime is gated to gtc_osiris_plus.
+        defaults['extract_badskysub'] = False
+        dtypes['extract_badskysub'] = bool
+        descr['extract_badskysub'] = 'For gtc_osiris_plus only, permit boxcar extraction on slits flagged ' \
+                                     'BADSKYSUB without subtracting a sky model'
+
         # Instantiate the parameter set
         super(ExtractionPar, self).__init__(list(pars.keys()),
                                         values=list(pars.values()),
@@ -5134,9 +5146,11 @@ class ExtractionPar(ParSet):
     def from_dict(cls, cfg):
         k = np.array([*cfg.keys()])
 
+        # BADSKYSUB proposal: recognize the instrument-specific opt-in keyword.
         # Basic keywords
         parkeys = ['boxcar_radius', 'std_prof_nsigma', 'min_frac_prof', 'sn_gauss', 'model_full_slit',
-                   'skip_extraction', 'skip_optimal', 'use_2dmodel_mask', 'use_user_fwhm', 'return_negative']
+                   'skip_extraction', 'skip_optimal', 'use_2dmodel_mask', 'use_user_fwhm', 'return_negative',
+                   'extract_badskysub']
 
         badkeys = np.array([pk not in parkeys for pk in k])
         if np.any(badkeys):

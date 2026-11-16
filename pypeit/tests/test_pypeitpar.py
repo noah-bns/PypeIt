@@ -1,6 +1,11 @@
 """
 Module to run tests on PypeItPar classes
 """
+# VERSION HISTORY
+# --------------------------------
+# v3.0 + Noah Bensoussan, 16/11/2026
+# - NEW: Verify the BADSKYSUB option defaults off and parses explicit config.
+
 import os
 
 from IPython import embed
@@ -138,7 +143,14 @@ def test_skysub():
     pypeitpar.SkySubPar()
 
 def test_extraction():
-    pypeitpar.ExtractionPar()
+    par = pypeitpar.ExtractionPar()
+    # BADSKYSUB proposal: cover the default, dictionary, and config parsing.
+    assert par['extract_badskysub'] is False
+    assert pypeitpar.ExtractionPar.from_dict(
+        {'extract_badskysub': True})['extract_badskysub'] is True
+    config = ['[reduce]', '    [[extraction]]', '        extract_badskysub = True']
+    par = pypeitpar.PypeItPar.from_cfg_lines(merge_with=config)
+    assert par['reduce']['extraction']['extract_badskysub'] is True
 
 def test_calibrations():
     pypeitpar.CalibrationsPar()
