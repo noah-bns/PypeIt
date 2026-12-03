@@ -16,9 +16,20 @@ Main driver class for skysubtraction and extraction
 # - MODIFICATION: Excluded these slits from global/local spectral-flexure
 #   measurements and their QA mask without changing spatial flexure handling.
 
+
+#v3.1 + Noah Bensoussan, 17/11/2026
+#- CHANGE: Determine the extraction option and eligibility masks before building
+#  the extraction slit image, so opted-in BADSKYSUB slit pixels are available.
+#- CHANGE: Build that slit image from the same eligible-slit indices used by
+#  extraction; BADSKYSUB is relaxed alone and other blocking flags remain active.
+#- CLARIFICATION: Do not change object finding. It precedes BADSKYSUB assignment;
+#  extraction only processes objects already returned by object finding.
+
+
 import inspect
 import numpy as np
 import os
+import copy
 
 from abc import ABCMeta
 
@@ -200,17 +211,46 @@ class Extract:
         elif objtype == 'science_coadd2d':
             self.spat_flexure_shift = None
 
-        # Initialize the slits
+
+        # BADSKYSUB CHANGE v3.1 -- BEGIN
+        # Set the instrument-specific opt-in BEFORE initialize_slits(), because
+        # that method constructs the pixel slitmask used by extraction.
+        # Object finding has already run before BADSKYSUB is assigned; this
+        # option does not create objects or relax object-finding criteria.
+        # It only controls whether an already-found object can use BADSKYSUB
+        # slit pixels during the later extraction stage.
+
+        # Preserve the original slit flags
+        self.badskysub_slits = slits.bitmask.flagged(
+            slits.mask, flag='BADSKYSUB')
+
+        self.extract_badskysub = (
+            self.spectrograph.name == 'gtc_osiris_plus'
+            and self.par['reduce']['extraction']['extract_badskysub'])
+
+        # Create an independent slit object for extraction
+        self.slits = copy.deepcopy(slits)
+
+        if self.extract_badskysub:
+            # Allow BADSKYSUB slits to participate in extraction
+            # Remove BADSKYSUB from the copied slit flags
+            self.slits.mask = self.slits.bitmask.turn_off(
+                self.slits.mask, 'BADSKYSUB')
+
+        # Determine extraction eligibility
+        self.extract_bpm = self.slits.bitmask.flagged(
+            self.slits.mask,
+            and_not=self.slits.bitmask.exclude_for_reducing)
+
+        self.flexure_bpm = self.extract_bpm.copy()
+        self.extract_bpm_init = self.extract_bpm.copy()
+
+        # BADSKYSUB CHANGE v3.1 -- END
+
+        # Initialize the slits after extraction eligibility is known. The
+        # v3.1 change below uses extract_bpm to construct the matching slitmask.
         log.info("Initializing slits")
         self.initialize_slits(slits)
-
-        # Internal bpm mask
-        # BADSKYSUB proposal: keep the original slit flags and derive separate
-        # extraction and flexure masks when the instrument-specific option is on.
-        self.extract_badskysub = _extract_badskysub_enabled(self.spectrograph, self.par)
-        self.badskysub_slits, self.extract_bpm, self.flexure_bpm = \
-            _slit_extraction_masks(self.slits, self.extract_badskysub)
-        self.extract_bpm_init = self.extract_bpm.copy()
 
         # These may be None (i.e. COADD2D)
         #self.waveTilts = caliBrate.wavetilts
@@ -270,6 +310,13 @@ class Extract:
             raise PypeItError("Cannot provide both wv_calib and waveimg to Extract")
         if wv_calib is not None and waveimg is None:
             self.wv_calib = wv_calib
+            print("self.slits is original slits:", self.slits is slits)
+            print("self.slits spat IDs:", self.slits.spat_id)
+            print("self.slits mask:", self.slits.mask)
+            print("BADSKYSUB bit values:",
+                self.slits.bitmask.flagged(self.slits.mask, flag='BADSKYSUB'))
+            print("exclude_for_reducing:",
+                self.slits.bitmask.exclude_for_reducing)
             self.waveimg = self.wv_calib.build_waveimg(self.tilts, self.slits, spat_flexure=self.spat_flexure_shift)
         elif wv_calib is None and waveimg is not None:
             self.waveimg = waveimg
@@ -280,6 +327,29 @@ class Extract:
             self.fwhmimg = wv_calib.build_fwhmimg(self.tilts, self.slits, initial=True, spat_flexure=self.spat_flexure_shift)
         else:
             log.warning("Spectral FWHM image could not be generated")
+       
+        fit = self.wv_calib.wv_fits[0]
+
+        print("\n===== WAVEFIT CONTENTS =====")
+        print("Fit spatial ID:", fit.spat_id)
+        print("Pixel fit:", fit.pixel_fit)
+        print("Wavelength fit:", fit.wave_fit)
+        print("Wavelength solution:", fit.wave_soln)
+        print("Centroid wavelength:", fit.cen_wave)
+        print("Dispersion:", fit.cen_disp)
+        print("RMS:", fit.rms)
+
+        for name in ['pixel_fit', 'wave_fit', 'wave_soln']:
+            values = getattr(fit, name)
+            if values is not None:
+                values = np.asarray(values)
+                print(
+                    name,
+                    "shape:", values.shape,
+                    "finite:", np.count_nonzero(np.isfinite(values)),
+                    "positive:", np.count_nonzero(values > 0),
+                    "min/max:", np.nanmin(values), np.nanmax(values)
+                )
 
         # get flatfield image for blaze function
         self.flatimg = None
@@ -342,7 +412,24 @@ class Extract:
                 tweaked slits are used.
         """
         # Slits
-        self.slits = slits
+        # Preserve the original slit flags
+        self.badskysub_slits = slits.bitmask.flagged(
+            slits.mask, flag='BADSKYSUB')
+
+        self.extract_badskysub = (
+            self.spectrograph.name == 'gtc_osiris_plus'
+            and self.par['reduce']['extraction']['extract_badskysub'])
+
+        # Create an independent slit object for extraction
+        self.slits = copy.deepcopy(slits)
+
+        if self.extract_badskysub:
+            # Allow BADSKYSUB slits to participate in extraction
+            # Remove BADSKYSUB from the copied slit flags
+            self.slits.mask = self.slits.bitmask.turn_off(
+                self.slits.mask, 'BADSKYSUB')
+
+        #self.slits = slits
         # Select the edges to use
 
         # TODO JFH: his is an ugly hack for the present moment until we get the slits object sorted out
@@ -358,8 +445,28 @@ class Extract:
         #self.slits_right = slits_right[:, gpm]
 
         # Slitmask
-        self.slitmask = self.slits.slit_img(initial=initial, flexure=self.spat_flexure_shift,
-                                            exclude_flag=self.slits.bitmask.exclude_for_reducing)
+                # Slitmask
+        # BADSKYSUB CHANGE v3.1 -- BEGIN
+        if self.extract_badskysub:
+            # Use the same eligibility result as extraction. This includes a
+            # BADSKYSUB-only slit when opted in, but still excludes a slit if
+            # another non-ignorable flag makes extract_bpm True.
+            #
+            # Do not add BADSKYSUB to exclude_flag here: slit_img's and_not
+            # semantics would ignore the entire slit whenever BADSKYSUB is
+            # present, including when another blocking flag is also present.
+            extraction_slit_indices = np.flatnonzero(
+                np.logical_not(self.extract_bpm))
+            self.slitmask = self.slits.slit_img(
+                initial=initial, flexure=self.spat_flexure_shift,
+                slitidx=extraction_slit_indices)
+        else:
+            # Preserve the existing slitmask selection when the option is off.
+            self.slitmask = self.slits.slit_img(
+                initial=initial, flexure=self.spat_flexure_shift,
+                exclude_flag=self.slits.bitmask.exclude_for_reducing)
+        # BADSKYSUB CHANGE v3.1 -- END
+
         # Now add the slitmask to the mask (i.e. post CR rejection in proc)
         # NOTE: this uses the par defined by EdgeTraceSet; this will
         # use the tweaked traces if they exist
@@ -409,10 +516,18 @@ class Extract:
                 # True  = Good, False = Bad for inmask
                 thismask = self.slitmask == sobj.SLITID  # pixels for this slit
                 inmask = self.sciImg.select_flag(invert=True) & thismask
-                slit_idx = self.slits.spatid_to_zero(sobj.SLITID)
+                
+            # 3. Check if the slit is flagged as BADSKYSUB. 
+            # If it is, set the skymodel to zero for that slit and perform a boxcar extraction without sky subtraction. 
+            # If it is not flagged as BADSKYSUB, perform a boxcar extraction with sky subtraction.
+            
+            # Added:
+                slit_idx = np.flatnonzero(self.slits.spat_id == sobj.SLITID)
+                if slit_idx.size != 1:
+                    raise PypeItError(
+                        f'Object slit ID {sobj.SLITID} does not match exactly one slit')
+                slit_idx = slit_idx[0]
                 if self.extract_badskysub and self.badskysub_slits[slit_idx]:
-                    # BADSKYSUB proposal: extract from the science image with
-                    # zero sky, rather than the globally sky-subtracted image.
                     log.warning(
                         f'Slit {sobj.SLITID} is flagged BADSKYSUB; extracting a boxcar spectrum '
                         'without subtracting sky')
@@ -817,8 +932,10 @@ class MultiSlitExtract(Extract):
             log.info("Local sky subtraction and extraction for slit: {:d}".format(slit_spat))
             thisobj = self.sobjs.SLITID == slit_spat    # indices of objects for this slit
             if not np.any(thisobj):
+                log.info("No objects found for slit: {:d}".format(slit_spat))
                 continue
             # Setup to run local skysub
+          
             thismask = self.slitmask == slit_spat   # pixels for this slit
             # True  = Good, False = Bad for inmask
             ingpm = base_gpm & thismask
